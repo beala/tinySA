@@ -121,6 +121,7 @@
 #define __BURST__                 // Burst modulation: TIM8 on PB9 keys the OOK of the Si4468 (GPIO1, normally CTS)
 #define __EXT_TRIGGER__           // Trigger EXTERNAL: a rising edge on the audio jack (PA4, EXTI4) starts each sweep
 #define __PULSE_CAL__             // PULSE CAL: the TCXO against pulses of a known period on the audio jack (pulse_cal.c)
+#define __GEN__                   // Console: "gen", the generator set in one command that answers when the carrier is there
 #define __UI_OFF__                // ui off: no LCD drawing while a PC is in control, a touch gives the UI back
 // #define DIRECT_CORRECTION        // Not enough space for config in one flash page.
 #define DB_PER_DEGREE_BELOW               0.056
@@ -2072,6 +2073,12 @@ extern bool ADF4351_frequency_changed;
 extern bool SI4463_frequency_changed;
 extern bool SI4463_offset_changed;
 extern int SI4463_is_in_tx_mode(void);
+extern bool output_tuning;
+extern void ADF4351_retune(void);
+extern int SI4463_pause_tx(void);
+extern int SI4463_is_tx_paused(void);
+extern int SI4463_sends(void);
+extern int SI4463_init_failed;
 #ifdef __BURST__
 extern void SI4463_burst_mode(int on);
 extern void SI4463_burst_start(float period, float on_time, uint16_t count);

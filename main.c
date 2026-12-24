@@ -108,6 +108,11 @@ static void set_frequencies(freq_t start, freq_t stop, uint16_t points);
 static bool sweep(bool break_on_operation);
 static long_t my_atoi(const char *p);
 static bool shell_check_connect(void);
+#ifdef __GEN__
+static bool gen_redraw;                 // sa_cmd.c
+static volatile bool gen_expired;
+static void gen_check(void);
+#endif
 
 uint8_t sweep_mode = SWEEP_ENABLE;
 uint16_t sweep_once_count = 1;
@@ -190,6 +195,10 @@ void shell_run_pending(bool ui_wait)
       set_ui(true);
 #endif
     local_func(shell_nargs - 1, &shell_args[1]);
+#ifdef __GEN__
+    if (gen_expired)              // the hold time ran out during the command: gen_check() sees to it, no reason to drop the prompt
+      operation_requested &= ~OP_CONSOLE;
+#endif
 
     if (ui_wait || operation_requested == OP_NONE) // Don't prompt if aborted
       shell_printf(VNA_SHELL_PROMPT_STR);
@@ -201,6 +210,13 @@ void shell_run_pending(bool ui_wait)
       chSysUnlock();
     }
 
+#ifdef __GEN__
+    if (gen_redraw && !ui_wait) {
+      gen_redraw = false;
+      if (MODE_OUTPUT(setting.mode) && !dirty)
+        draw_menu();
+    }
+#endif
     if (dirty && !ui_wait) {      // not over the screen that waits
       if (MODE_OUTPUT(setting.mode))
         draw_menu();    // update screen if in output mode and dirty
@@ -339,6 +355,9 @@ static THD_FUNCTION(Thread1, arg)
     }
 //  STOP_PROFILE
     shell_run_pending(false);
+#ifdef __GEN__
+    gen_check();
+#endif
 #ifdef __USE_USB_MSC__
     // "usbdisk on" from the shell
     if (msc_enter_request) {
@@ -548,6 +567,10 @@ VNA_SHELL_FUNCTION(cmd_status)
     shell_printf("Paused\r\n");
   else
     shell_printf("Resumed\r\n");
+#ifdef TINYSA4
+  if (SI4463_init_failed)
+    shell_printf("SI4468 setup failed %d times\r\n", SI4463_init_failed);
+#endif
 }
 
 VNA_SHELL_FUNCTION(cmd_resume)
@@ -2929,6 +2952,9 @@ static const VNAShellCommand commands[] =
     { "load", cmd_load,   CMD_RUN_IN_LOAD },
     { "ext_gain", cmd_ext_gain, CMD_RUN_IN_LOAD},
     { "output", cmd_output,    CMD_RUN_IN_LOAD },
+#ifdef __GEN__
+    { "gen", cmd_gen,    CMD_WAIT_MUTEX | CMD_RUN_IN_LOAD },
+#endif
     { "deviceid", cmd_deviceid,    CMD_RUN_IN_LOAD },
 #ifdef __UI_OFF__
     { "selftest", cmd_selftest,    CMD_WAIT_MUTEX | CMD_UI_ON },    // ui on: in the sweep thread

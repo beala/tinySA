@@ -332,6 +332,202 @@ VNA_SHELL_FUNCTION(cmd_ultra_start)
 */
 #endif
 
+#ifdef __GEN__
+/*
+ * gen: the tinySA as a signal source for a script. One command sets frequency and strength, and its answer
+ * comes when the carrier is there, not before. Every answer is one line that begins with ok or error.
+ *
+ *   gen {freq} [dB]                   carrier on. 0 dB (default) is full strength, down to -46 in the steps of the Si4468's own
+ *                                     drive and the output switch; the nearest one is taken and answered. The attenuator behind
+ *                                     the mixer is not used, so that whatever leaks gets weaker together with the output.
+ *   gen off                           carrier off, whatever had been set
+ *   gen                               what is on now
+ *   gen limit {start} {stop}          allow this range and nothing outside the ranges given, up to four; "gen limit off". Until power off.
+ *   gen hold {seconds}                off by itself if no gen command comes for so long, or the USB plug is pulled; 0: never
+ *
+ * A change of frequency switches the carrier off, tunes and switches it on again, so nothing is sent in between.
+ * With "ui off" nothing waits for the screen.
+ */
+#define GEN_LIMITS 4
+#define GEN_LOWEST_DRIVE 2                    // the table of the drive is too coarse below
+static freq_t gen_limit[GEN_LIMITS][2];
+static uint8_t gen_limits = 0;
+static uint16_t gen_hold = 0;                 // seconds
+static virtual_timer_t gen_timer;
+static volatile bool gen_expired = false;
+static bool gen_is_on = false, gen_lost = false, gen_redraw = false;
+static freq_t gen_freq;
+static uint8_t gen_switch, gen_drive;
+
+static void gen_timer_cb(void *p)
+{
+  (void)p;
+  gen_expired = true;
+  operation_requested |= OP_CONSOLE;          // ends the endless sweep of the output mode, then gen_check() runs
+}
+
+static void gen_keep(void)                    // a command came: the hold time starts again
+{
+  chVTReset(&gen_timer);
+  gen_expired = false;
+  if (gen_hold && gen_is_on)
+    chVTSet(&gen_timer, S2ST(gen_hold), gen_timer_cb, NULL);
+}
+
+static float gen_level(int sw, int drive)
+{
+  return si_drive_dBm[drive] - (sw ? SWITCH_ATTENUATION : 0);
+}
+
+static bool gen_off(void)
+{
+  gen_is_on = false;
+  chVTReset(&gen_timer);
+  gen_redraw = true;
+  if (setting.mode != M_GENLOW)               // an input mode or the high output: nothing of ours is on
+    return true;
+  setting.mute = true;
+  set_output_path(gen_freq, 0);
+  force_signal_path = false;                  // by hand the level is that of the menu again
+  test_output_switch = test_output_drive = test_path = 0;
+  return !SI4463_is_in_tx_mode() || !SI4463_sends();
+}
+
+static bool gen_on(freq_t f, int sw, int drive)
+{
+  const bool tuned = gen_is_on && f == gen_freq && !dirty && setting.mode == M_GENLOW && force_signal_path;
+  if (setting.mode != M_GENLOW) {
+    menu_move_top();
+    set_mode(M_GENLOW);
+    menu_push_lowoutput();
+  }
+  force_signal_path = true;
+  test_path = f >= MAX_LOW_OUTPUT_FREQ ? PATH_ULTRA : f > MINIMUM_DIRECT_FREQ ? PATH_DIRECT : PATH_LOW;
+  test_output_switch = sw;
+  test_output_drive = drive;
+  test_output_attenuate = 0;
+  gen_freq = f; gen_switch = sw; gen_drive = drive;
+  if (!tuned) {
+    setting.level_sweep = 0;
+    set_sweep_frequency(ST_CW, f);
+    dirty = true;
+    setting.mute = test_path != PATH_DIRECT;  // both chips are tuned with the carrier off (the direct path is only tuned when it is on)
+    output_tuning = true;
+    perform(false, 0, f, false);
+    output_tuning = false;
+    if (test_path != PATH_DIRECT) {           // first the LO, awake and locked, then the carrier
+      enable_ADF_output(true, setting.tracking_output);
+      my_microsecond_delay(1000);
+      ADF4351_retune();
+      my_microsecond_delay(1000);
+    }
+  }
+  setting.mute = false;
+  set_output_path(f, 0);
+  for (int i = 0; i < 20; i++) {
+    my_microsecond_delay(500);
+    if (SI4463_sends()) {
+      gen_is_on = true;
+      gen_lost = false;
+      gen_redraw = true;
+      return true;
+    }
+  }
+  gen_off();
+  return false;
+}
+
+// In the sweep thread, between sweeps: the script went silent or the plug was pulled
+static void gen_check(void)
+{
+  if (gen_is_on && (gen_expired || (gen_hold && !shell_check_connect()))) {
+    gen_off();
+    gen_lost = true;
+  }
+  gen_expired = false;
+}
+
+static void gen_answer(void)
+{
+  if (gen_is_on)
+    shell_printf("ok on %D %.1f lo %D s%d d%d\r\n", gen_freq, gen_level(gen_switch, gen_drive), test_path == PATH_DIRECT ? (freq_t)0 : real_old_freq[ADF4351_LO], gen_switch, gen_drive);
+  else
+    shell_printf(gen_lost ? "ok off by hold\r\n" : "ok off\r\n");
+}
+
+VNA_SHELL_FUNCTION(cmd_gen)
+{
+  chVTReset(&gen_timer);                      // not in the middle of a command; gen_keep() starts it again
+  if (gen_is_on && (setting.mode != M_GENLOW || !force_signal_path || setting.mute))
+    gen_is_on = false;                        // changed by hand or by another command
+  if (argc == 0) {
+    gen_keep();
+    gen_answer();
+    return;
+  }
+  if (strcmp(argv[0], "off") == 0) {
+    if (gen_off()) {
+      gen_lost = false;
+      gen_answer();
+    } else
+      shell_printf("error the Si4468 does not stop\r\n");
+    return;
+  }
+  if (strcmp(argv[0], "hold") == 0 && argc == 2) {
+    gen_hold = my_atoui(argv[1]);
+    gen_keep();
+    shell_printf("ok hold %d\r\n", gen_hold);
+    return;
+  }
+  if (strcmp(argv[0], "limit") == 0) {
+    if (argc == 2 && strcmp(argv[1], "off") == 0)
+      gen_limits = 0;
+    else if (argc == 3) {
+      if (gen_limits == GEN_LIMITS) {
+        shell_printf("error no more than %d ranges\r\n", GEN_LIMITS);
+        return;
+      }
+      gen_limit[gen_limits][0] = my_atoui(argv[1]);
+      gen_limit[gen_limits++][1] = my_atoui(argv[2]);
+    } else if (argc != 1)
+      goto usage;
+    shell_printf("ok limit");
+    for (int i = 0; i < gen_limits; i++)
+      shell_printf(" %D %D", gen_limit[i][0], gen_limit[i][1]);
+    shell_printf(gen_limits ? "\r\n" : " off\r\n");
+    return;
+  }
+  if (argv[0][0] < '0' || argv[0][0] > '9' || argc > 2)
+    goto usage;
+  const freq_t f = my_atoui(argv[0]);
+  const float want = argc == 2 ? my_atof(argv[1]) : 0;
+  bool allowed = gen_limits == 0;
+  for (int i = 0; i < gen_limits; i++)
+    if (f >= gen_limit[i][0] && f <= gen_limit[i][1])
+      allowed = true;
+  if (!allowed || f < 100000 || f > ULTRA_MAX_FREQ) {
+    shell_printf("error frequency not allowed\r\n");   // what was on stays on
+    return;
+  }
+  int sw = 0, drive = 18;
+  float best = 1000;
+  for (int s = 0; s < 2; s++)
+    for (int d = GEN_LOWEST_DRIVE; d <= 18; d++) {
+      float e = gen_level(s, d) - want;
+      if (e < 0) e = -e;
+      if (e < best) { best = e; sw = s; drive = d; }
+    }
+  if (gen_on(f, sw, drive)) {
+    gen_keep();
+    gen_answer();
+  } else
+    shell_printf("error the Si4468 does not send\r\n");
+  return;
+usage:
+  shell_printf("error usage: gen [{freq} [dB]|off|limit [off|{start} {stop}]|hold {seconds}]\r\n");
+}
+#endif
+
 VNA_SHELL_FUNCTION(cmd_output)
 {
 #ifdef TINYSA4
@@ -693,7 +889,7 @@ VNA_SHELL_FUNCTION(cmd_if)
 #endif
     return;
   }
-  freq_t a = (freq_t)my_atoi(argv[0]);
+  freq_t a = my_atoui(argv[0]);         // also 1070M, as the usage says
   freq_t f = DEFAULT_IF;
 #ifdef TINYSA4
   if (hw_if)

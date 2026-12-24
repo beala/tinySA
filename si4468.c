@@ -607,6 +607,13 @@ freq_t ADF4351_commit_frequency(const ADF4351_plan_t *p) {
   return p->actual;
 }
 
+// The same frequency once more: register 0 makes the MAX2871 look for its VCO, which fails when it is written while the
+// chip wakes up, as ADF4351_enable_out(true) does. The chip then stays unlocked until the next change of frequency.
+void ADF4351_retune(void)
+{
+  sendConfig();
+}
+
 uint64_t ADF4351_set_frequency(int channel, uint64_t freqHz) {
   (void) channel;
   ADF4351_plan_t p;
@@ -1218,6 +1225,7 @@ static int SI4463_band = -1;
 //static float SI4463_step_size = 100;        // Will be recalculated once used
 static uint8_t SI4463_channel = 0;
 static uint8_t SI4463_in_tx_mode = false;
+static uint8_t SI4463_tx_paused = false;      // in TX mode with the PA off, see SI4463_pause_tx()
 //int SI4463_R = 5;
 static int SI4463_output_level = 0x20;
 #ifdef __BURST__
@@ -1750,6 +1758,7 @@ void SI4463_start_tx(uint8_t CHANNEL)
     SI4463_do_api(data, sizeof(data), NULL, 0);
   }
   SI4463_in_tx_mode = true;
+  SI4463_tx_paused = false;
   my_microsecond_delay(1000);
 #if 0       // Check state for debugging
   s = SI4463_get_state();
@@ -2765,9 +2774,10 @@ freq_t SI4463_set_freq(freq_t freq)
     SI4463_set_IF(SI4463_band);
     prev_band = SI4463_band;
   }
-  if (SI4463_in_tx_mode)
-    SI4463_start_tx(0);
-  else {
+  if (SI4463_in_tx_mode) {
+    if (!SI4463_tx_paused)          // paused: tuned, but no carrier before SI4463_start_tx()
+      SI4463_start_tx(0);
+  } else {
     SI4463_start_rx(0);
   }
 //  SI4463_set_gpio(3,SI446X_GPIO_MODE_DRIVE0);        // For measuring duration of set_freq
@@ -2775,8 +2785,16 @@ freq_t SI4463_set_freq(freq_t freq)
   return actual_freq;
 }
 
+// Setting up the SI4468 can fail. Trying again without an end kept the sweep thread here for good: every
+// console command that waits for it timed out until the power was cycled. After SI4463_INIT_TRIES, each
+// with a longer time in shutdown, give up and let the next change of mode or output try again.
+#define SI4463_INIT_TRIES  6
+int SI4463_init_failed = 0;     // how often it gave up since power on, shown by "status"
+
 void SI4463_init_rx(void)
 {
+  int tries = 0;
+  SI4463_tx_paused = false;
 #ifdef __BURST__
   if (SI4463_burst) {                       // the reset makes GPIO1 the CTS output again
     SI4463_burst_release_pin();
@@ -2784,10 +2802,17 @@ void SI4463_init_rx(void)
   }
 #endif
  reset:
+  if (tries++ >= SI4463_INIT_TRIES) {
+    SI4463_init_failed++;
+    SI4463_in_tx_mode = false;
+    clear_frequency_cache();
+    prev_band = -1;
+    return;
+  }
   SI_SDN_LOW;
   my_microsecond_delay(10000);
   SI_SDN_HIGH;
-  my_microsecond_delay(10000);
+  my_microsecond_delay(10000 * tries);
   SI_SDN_LOW;
   my_microsecond_delay(100000);
   if (SI4463_WAIT_CTS) {
@@ -2821,6 +2846,47 @@ void SI4463_init_tx(void)
 int SI4463_is_in_tx_mode(void)
 {
   return SI4463_in_tx_mode;
+}
+
+// What the chip itself says it does. Not SI4463_get_state(): that reads fast response register B, which
+// radio_config_Si4468_default.h leaves unused, so it always says 0.
+static si446x_state_t SI4463_ask_state(void)
+{
+  uint8_t data[2] = { SI446X_CMD_ID_REQUEST_DEVICE_STATE, 0 };
+  if (SI4463_do_api(data, 1, data, sizeof(data)))
+    return SI446X_STATE_NOCHANGE;
+  return (si446x_state_t)(data[0] & 0x0f);
+}
+
+// Carrier off without the reset of SI4463_init_rx(), which takes 120 ms and can fail: the chip goes to READY,
+// where the PA is off, and keeps its TX settings; SI4463_start_tx() sends again. in_tx_mode stays set, so that
+// leaving the output mode still does the full SI4463_init_rx() that the receiver needs. 0: the chip says it is off.
+int SI4463_pause_tx(void)
+{
+#ifdef __BURST__
+  if (SI4463_burst)
+    SI4463_burst_stop();
+#endif
+  SI4463_tx_paused = true;
+  if (SI4463_set_state(SI446X_STATE_READY))
+    return -1;
+  for (int i = 0; i < 20; i++) {
+    si446x_state_t s = SI4463_ask_state();
+    if (s == SI446X_STATE_READY || s == SI446X_STATE_READY2 || s == SI446X_STATE_SPI_ACTIVE)
+      return 0;
+    my_microsecond_delay(100);
+  }
+  return -1;
+}
+
+int SI4463_is_tx_paused(void)
+{
+  return SI4463_tx_paused;
+}
+
+int SI4463_sends(void)
+{
+  return SI4463_ask_state() == SI446X_STATE_TX;
 }
 
 void enable_extra_lna(int s)

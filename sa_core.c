@@ -226,6 +226,10 @@ void set_output_step_atten(int s)
   }
 }
 
+#ifdef __GEN__
+bool output_tuning = false;     // sa_cmd.c, gen_on()
+#endif
+
 void set_output_path(freq_t f, float level)
 {
   LO_harmonic = false;
@@ -233,6 +237,10 @@ void set_output_path(freq_t f, float level)
   if (force_signal_path) {
     signal_path = test_path;
     setting.mixer_output = (signal_path == PATH_ULTRA);
+    if (setting.mute) {         // "output off" also under a path set by "q" or "gen"
+      signal_path = PATH_OFF;
+      goto set_path;
+    }
     if (test_output_drive >=0) {
       setting.atten_step = test_output_switch;
       set_output_drive(test_output_drive);
@@ -370,8 +378,15 @@ void set_output_path(freq_t f, float level)
 #endif
   switch(signal_path) {
   case PATH_OFF:
+#ifdef TINYSA4
+    if (SI4463_is_in_tx_mode() && !SI4463_is_tx_paused() && SI4463_pause_tx())
+#else
     if (SI4463_is_in_tx_mode())
+#endif
       SI4463_init_rx();
+#ifdef __GEN__
+    if (!output_tuning)         // only silent for a change of frequency: the LO stays awake
+#endif
     enable_ADF_output(false,false);
 
     break;
@@ -413,6 +428,10 @@ void set_output_path(freq_t f, float level)
     enable_rx_output(!setting.atten_step);
     if (!SI4463_is_in_tx_mode())
       SI4463_init_tx();
+#ifdef TINYSA4
+    else if (SI4463_is_tx_paused())
+      SI4463_start_tx(0);
+#endif
     break;
   }
   setting.spur_removal &= 0xFE;
@@ -4436,6 +4455,8 @@ again:                                                              // Spur redu
           local_IF = spur_IF; // static spur table IF
         else {
           local_IF = config.frequency_IF1;          // the filter centre: a 0.5 MHz filter offset costs <= 1.5 dB either way
+          if (setting.mode == M_GENLOW)             // the generator where it was before V1.4345: 3 dB more on a ZS407 that was measured
+            local_IF -= 500000;
           setting.frequency_IF = local_IF;
           fill_spur_table();
         }

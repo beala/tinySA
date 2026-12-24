@@ -425,7 +425,9 @@ static void usb_event(USBDriver *usbp, usbevent_t event) {
 #ifdef __UI_OFF__
     /* ui off: the sweep loop gives the UI back without the PC, but an output mode
        keeps sweeping until an operation is requested.*/
+#ifndef __GEN__                         // gen_check() has to see that the plug is out, ui off or not
     if (ui_off)
+#endif
       operation_requested |= OP_CONSOLE;
 #endif
 
