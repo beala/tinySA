@@ -344,6 +344,12 @@ VNA_SHELL_FUNCTION(cmd_ultra_start)
  *   gen                               what is on now
  *   gen limit {start} {stop}          allow this range and nothing outside the ranges given, up to four; "gen limit off". Until power off.
  *   gen hold {seconds}                off by itself if no gen command comes for so long, or the USB plug is pulled; 0: never
+ *   gen data {bit/s} [{Hz}]           the tone carries the Si4468's own PN9 as 2GFSK with this deviation (half the rate); "gen data off"
+ *   gen also {freq}                   beside a direct tone (823 to 1130 MHz) the LO sends a second one; "gen also off"
+ *   gen score [{n}]                   takes a list of n steps, see gen_play.c
+ *   gen play {freq} [{times}]         plays it around this frequency; 0: until a command, a touch or the jog button
+ *   gen crash                         where the processor stopped, if it did: then the tinySA starts again by itself, silent;
+ *                                     "gen crash test" stops it, to see that
  *
  * A change of frequency switches the carrier off, tunes and switches it on again, so nothing is sent in between.
  * With "ui off" nothing waits for the screen.
@@ -358,12 +364,73 @@ static volatile bool gen_expired = false;
 static bool gen_is_on = false, gen_lost = false, gen_redraw = false;
 static freq_t gen_freq;
 static uint8_t gen_switch, gen_drive;
+static freq_t gen_also = 0;                   // the second tone
+static bool gen_data = false;                 // the tone carries data
+static uint32_t gen_rate = 500000, gen_dev = 250000;
+
+// The score lies in the memory of the traces, which an output mode does not use
+typedef struct __attribute__((__may_alias__)) {
+  uint32_t us;                                // 10 us to 40 s
+  int32_t  what;                              // from the middle in 10 Hz << 8 | GEN_ALSO | GEN_DATA | output switch << 5 | drive, 0: silence
+} gen_step_t;
+#define GEN_STEPS     ((int)(sizeof(measured) / sizeof(gen_step_t)))
+#define gen_score     ((gen_step_t *)measured)
+#define GEN_DATA      0x40
+#define GEN_ALSO      0x80
+#define GEN_DRIVE(w)  ((w) & 31)
+#define GEN_SWITCH(w) (((w) >> 5) & 1)
+#define GEN_SHIFT(w)  (((w) >> 8) * 10)
+static int gen_steps = 0;
+static uint32_t gen_sum, gen_times;
+static freq_t gen_base;
+static bool gen_waiting = false;              // to be played once the prompt is out
+static struct { uint32_t pass, late, most, clock; uint16_t step; bool any, broke; } gen_played;
+static void gen_play(void);                   // gen_play.c
+
+// HardFault: noted where no start clears it, and in 6 s the watchdog starts the tinySA again, whatever becomes of the screen.
+// It is not used for anything else: a firmware update from the SD card would not survive it
+#define GEN_CRASH ((volatile uint32_t *)0x10001FE0)          // the end of the CCM
+#define GEN_CRASHED 0x67656E21
+static void gen_crashed(const uint32_t *sp)
+{
+  IWDG->KR = 0xCCCC;
+  IWDG->KR = 0x5555;
+  IWDG->PR = 6;                               // 40 kHz / 256
+  IWDG->RLR = 940;
+  for (volatile int i = 0; IWDG->SR && i < 100000; i++) ;
+  IWDG->KR = 0xAAAA;
+  GEN_CRASH[0] = GEN_CRASHED;
+  GEN_CRASH[1] = (uint32_t)sp;
+  GEN_CRASH[2] = sp[6];                       // pc
+  GEN_CRASH[3] = sp[5];                       // lr
+}
+
+static uint32_t gen_hash(void)
+{
+  uint32_t h = 2166136261u;
+  for (int i = 0; i < gen_steps; i++) {
+    h = (h ^ gen_score[i].us) * 16777619u;
+    h = (h ^ (uint32_t)gen_score[i].what) * 16777619u;
+  }
+  return h;
+}
+
+static int gen_packet_bytes(uint32_t us)
+{
+  const uint32_t n = (uint64_t)us * gen_rate / 8000000;
+  return n > 8191 ? 8191 : n;
+}
 
 static void gen_timer_cb(void *p)
 {
   (void)p;
+  if (gen_expired)                            // nobody came: something hangs, with the carrier on
+    NVIC_SystemReset();
   gen_expired = true;
   operation_requested |= OP_CONSOLE;          // ends the endless sweep of the output mode, then gen_check() runs
+  chSysLockFromISR();
+  chVTSetI(&gen_timer, S2ST(10), gen_timer_cb, NULL);
+  chSysUnlockFromISR();
 }
 
 static void gen_keep(void)                    // a command came: the hold time starts again
@@ -382,6 +449,8 @@ static float gen_level(int sw, int drive)
 static bool gen_off(void)
 {
   gen_is_on = false;
+  output_second = false;
+  SI4463_data = false;                        // by hand it is a plain carrier again
   chVTReset(&gen_timer);
   gen_redraw = true;
   if (setting.mode != M_GENLOW)               // an input mode or the high output: nothing of ours is on
@@ -390,24 +459,74 @@ static bool gen_off(void)
   set_output_path(gen_freq, 0);
   force_signal_path = false;                  // by hand the level is that of the menu again
   test_output_switch = test_output_drive = test_path = 0;
+  if (SI4463_is_in_tx_mode() && (SI4463_sends() || SI4463_unanswered))
+    SI4463_revive();                          // it does not listen: off is off
   return !SI4463_is_in_tx_mode() || !SI4463_sends();
 }
 
-static bool gen_on(freq_t f, int sw, int drive)
+static void gen_mode(void)
 {
-  const bool tuned = gen_is_on && f == gen_freq && !dirty && setting.mode == M_GENLOW && force_signal_path;
   if (setting.mode != M_GENLOW) {
     menu_move_top();
     set_mode(M_GENLOW);
     menu_push_lowoutput();
   }
+}
+
+static bool gen_allowed(freq_t f)
+{
+  for (int i = 0; i < gen_limits; i++)
+    if (f >= gen_limit[i][0] && f <= gen_limit[i][1])
+      return true;
+  return gen_limits == 0;
+}
+
+static void gen_second_off(void)
+{
+  gen_also = 0;
+  if (output_second) {
+    output_second = false;
+    enable_ADF_output(false, false);
+  }
+}
+
+static freq_t gen_second(freq_t f)
+{
+  output_second = true;
+  enable_ADF_output(true, false);             // awake and locked, as in gen_on()
+  my_microsecond_delay(1000);
+  f = ADF4351_set_frequency(0, f);
+  ADF4351_retune();
+  my_microsecond_delay(1000);
+  clear_frequency_cache();                    // it is not where the firmware left it
+  return f;
+}
+
+static bool gen_on(freq_t f, int sw, int drive)
+{
+  if (SI4463_unanswered || SI4463_wait_CTS()) {         // it hangs, or a command got lost
+    SI4463_revive();
+    gen_is_on = false;
+  }
+  const bool tuned = gen_is_on && f == gen_freq && !dirty && setting.mode == M_GENLOW && force_signal_path;
+  gen_mode();
   force_signal_path = true;
   test_path = f >= MAX_LOW_OUTPUT_FREQ ? PATH_ULTRA : f > MINIMUM_DIRECT_FREQ ? PATH_DIRECT : PATH_LOW;
   test_output_switch = sw;
   test_output_drive = drive;
   test_output_attenuate = 0;
   gen_freq = f; gen_switch = sw; gen_drive = drive;
+  SI4463_data = gen_data;
+  if (test_path != PATH_DIRECT) {
+    output_second = false;
+    gen_also = 0;
+  }
   if (!tuned) {
+    if (test_path == PATH_DIRECT) {           // perform() starts the carrier before it tunes: at 1070 MHz, after the mixed path
+      if (SI4463_is_in_tx_mode())
+        SI4463_pause_tx();
+      SI4463_set_freq(f);
+    }
     setting.level_sweep = 0;
     set_sweep_frequency(ST_CW, f);
     dirty = true;
@@ -427,6 +546,8 @@ static bool gen_on(freq_t f, int sw, int drive)
   for (int i = 0; i < 20; i++) {
     my_microsecond_delay(500);
     if (SI4463_sends()) {
+      if (gen_also && !(tuned && output_second))
+        gen_second(gen_also);
       gen_is_on = true;
       gen_lost = false;
       gen_redraw = true;
@@ -442,17 +563,36 @@ static void gen_check(void)
 {
   if (gen_is_on && (gen_expired || (gen_hold && !shell_check_connect()))) {
     gen_off();
+    gen_also = 0;
     gen_lost = true;
   }
-  gen_expired = false;
+  if (gen_expired) {
+    chVTReset(&gen_timer);
+    gen_expired = false;
+  }
+  if (gen_waiting) {
+    gen_waiting = false;
+    gen_play();
+    chVTReset(&gen_timer);
+    gen_expired = false;
+  }
 }
 
 static void gen_answer(void)
 {
-  if (gen_is_on)
-    shell_printf("ok on %D %.1f lo %D s%d d%d\r\n", gen_freq, gen_level(gen_switch, gen_drive), test_path == PATH_DIRECT ? (freq_t)0 : real_old_freq[ADF4351_LO], gen_switch, gen_drive);
-  else
-    shell_printf(gen_lost ? "ok off by hold\r\n" : "ok off\r\n");
+  if (gen_is_on) {
+    shell_printf("ok on %D %.1f lo %D s%d d%d", gen_freq, gen_level(gen_switch, gen_drive), test_path == PATH_DIRECT ? (freq_t)0 : real_old_freq[ADF4351_LO], gen_switch, gen_drive);
+    if (gen_data)
+      shell_printf(" data %d %d", gen_rate, gen_dev);
+    if (gen_also)
+      shell_printf(" also %D", gen_also);
+  } else {
+    shell_printf(gen_played.broke ? "error the Si4468 stopped answering, it was started again:" : gen_lost ? "ok off by hold" : "ok off");
+    if (gen_played.any)                       // the CPU clock against the TCXO in ppm
+      shell_printf(" played %d step %d late %d most %d clock %d", gen_played.pass, gen_played.step, gen_played.late, gen_played.most,
+                   (int)((int64_t)gen_played.clock * 1000000 / ((STM32_SYSCLK / 1000000) << 16)) - 1000000);
+  }
+  shell_printf("\r\n");
 }
 
 VNA_SHELL_FUNCTION(cmd_gen)
@@ -465,12 +605,27 @@ VNA_SHELL_FUNCTION(cmd_gen)
     gen_answer();
     return;
   }
+  gen_waiting = false;
   if (strcmp(argv[0], "off") == 0) {
+    gen_also = 0;
     if (gen_off()) {
       gen_lost = false;
+      gen_played.any = false;
       gen_answer();
     } else
       shell_printf("error the Si4468 does not stop\r\n");
+    return;
+  }
+  if (strcmp(argv[0], "crash") == 0) {
+    if (argc == 2 && strcmp(argv[1], "test") == 0) {
+      void (*volatile nowhere)(void) = NULL;        // like an empty entry in a driver's table
+      nowhere();
+    }
+    if (GEN_CRASH[0] == GEN_CRASHED)
+      shell_printf("ok crash pc %08x lr %08x sp %08x\r\n", GEN_CRASH[2], GEN_CRASH[3], GEN_CRASH[1]);
+    else
+      shell_printf("ok no crash\r\n");
+    GEN_CRASH[0] = 0;
     return;
   }
   if (strcmp(argv[0], "hold") == 0 && argc == 2) {
@@ -489,6 +644,10 @@ VNA_SHELL_FUNCTION(cmd_gen)
       }
       gen_limit[gen_limits][0] = my_atoui(argv[1]);
       gen_limit[gen_limits++][1] = my_atoui(argv[2]);
+      if (gen_also && !gen_allowed(gen_also))       // it counts for what is on already
+        gen_second_off();
+      if (gen_is_on && !gen_allowed(gen_freq))
+        gen_off();
     } else if (argc != 1)
       goto usage;
     shell_printf("ok limit");
@@ -497,15 +656,129 @@ VNA_SHELL_FUNCTION(cmd_gen)
     shell_printf(gen_limits ? "\r\n" : " off\r\n");
     return;
   }
+  if (strcmp(argv[0], "data") == 0) {
+    if (argc == 2 && strcmp(argv[1], "off") == 0)
+      gen_data = false;
+    else if (argc == 2 || argc == 3) {
+      const uint32_t r = my_atoui(argv[1]), d = argc == 3 ? my_atoui(argv[2]) : r / 2;
+      if (r < 100 || r > 500000 || d > 1500000) {       // at 1 Mbit/s its modem stops altogether, even gen_offset() has no effect
+        shell_printf("error 100 to 500000 bit/s, up to 1500000 Hz\r\n");
+        return;
+      }
+      gen_rate = SI4463_data_bps = r;
+      gen_dev = SI4463_data_dev = d;
+      gen_data = true;
+    } else if (argc != 1)
+      goto usage;
+    if (gen_is_on && argc > 1) {              // start again with it
+      SI4463_data = gen_data;
+      SI4463_pause_tx();
+      SI4463_start_tx(0);
+    }
+    gen_keep();
+    shell_printf(gen_data ? "ok data %d %d\r\n" : "ok data off\r\n", gen_rate, gen_dev);
+    return;
+  }
+  if (strcmp(argv[0], "also") == 0) {
+    if (argc == 2 && strcmp(argv[1], "off") == 0) {
+      gen_second_off();
+    } else if (argc == 2) {
+      const freq_t f = my_atoui(argv[1]);
+      if (!gen_allowed(f) || f < 100000000 || f > 6000000000ULL) {
+        shell_printf("error frequency not allowed\r\n");
+        return;
+      }
+      if (!gen_is_on || test_path != PATH_DIRECT) {
+        shell_printf("error only beside a tone from %D to %D\r\n", (freq_t)MINIMUM_DIRECT_FREQ, MAX_LOW_OUTPUT_FREQ);
+        return;
+      }
+      gen_also = gen_second(f);
+    } else if (argc != 1)
+      goto usage;
+    gen_keep();
+    if (gen_also)
+      shell_printf("ok also %D\r\n", gen_also);
+    else
+      shell_printf("ok also off\r\n");
+    return;
+  }
+  if (strcmp(argv[0], "score") == 0 && argc <= 2) {
+    if (argc == 2) {
+      const uint32_t n = my_atoui(argv[1]);
+      if (n < 1 || n > (uint32_t)GEN_STEPS || shell_stream == NULL) {
+        shell_printf("error 1 to %d steps\r\n", GEN_STEPS);
+        return;
+      }
+      gen_off();
+      gen_mode();
+      gen_steps = 0;
+      shell_printf("ok send %d\r\n", n * sizeof(gen_step_t) + 1);              // and an end mark: a last USB packet that is full waits for the next one
+      uint32_t got = 0;
+      msg_t c;                                                      // byte by byte: the driver's read of a whole block puts every USB buffer in the same place
+      while ((c = ibqGetTimeout(&SDU1.ibqueue, MS2ST(3000))) >= 0 && got < n * sizeof(gen_step_t))
+        ((uint8_t *)gen_score)[got++] = c;
+      if (got != n * sizeof(gen_step_t) || c != '.') {
+        while (ibqGetTimeout(&SDU1.ibqueue, MS2ST(100)) >= 0);      // the rest is not meant as commands
+        shell_printf("error only %d bytes came\r\n", got);
+        return;
+      }
+      gen_steps = n;
+      gen_sum = gen_hash();
+    }
+    uint64_t us = 0;
+    for (int i = 0; i < gen_steps; i++)
+      us += gen_score[i].us;
+    shell_printf("ok score %d of %d, %D us, sum %u\r\n", gen_steps, GEN_STEPS, us, gen_sum);
+    return;
+  }
+  if (strcmp(argv[0], "play") == 0 && (argc == 2 || argc == 3)) {
+    const freq_t f = my_atoui(argv[1]);
+    const bool direct = f < MAX_LOW_OUTPUT_FREQ;
+    if (!gen_allowed(f) || f <= MINIMUM_DIRECT_FREQ || f > 6000000000ULL) {
+      shell_printf("error frequency not allowed\r\n");
+      return;
+    }
+    if (gen_steps == 0 || setting.mode != M_GENLOW || gen_hash() != gen_sum) {
+      gen_steps = 0;
+      shell_printf("error no score\r\n");
+      return;
+    }
+    for (int i = 0; i < gen_steps; i++) {
+      const gen_step_t s = gen_score[i];
+      const int32_t shift = GEN_SHIFT(s.what);
+      const char *wrong = NULL;
+      if (s.us < 10 || s.us > 40000000)
+        wrong = "10 us to 40 s";
+      else if ((s.what & GEN_ALSO) && !(direct && gen_also))
+        wrong = "no second tone";
+      else if (GEN_DRIVE(s.what) == 0)
+        continue;
+      else if (GEN_DRIVE(s.what) < GEN_LOWEST_DRIVE || GEN_DRIVE(s.what) > 18)
+        wrong = "drive 2 to 18";
+      else if (!gen_allowed(f + shift))
+        wrong = "frequency not allowed";
+      else if (direct && (shift > 900000 || shift < -900000))
+        wrong = "too far";
+      else if ((s.what & GEN_DATA) && gen_packet_bytes(s.us) < 12)
+        wrong = "too short for data";
+      if (wrong) {
+        shell_printf("error step %d: %s\r\n", i, wrong);
+        return;
+      }
+    }
+    gen_base = f;
+    gen_times = argc == 3 ? my_atoui(argv[2]) : 1;
+    gen_waiting = true;                       // gen_check() plays it when the prompt is out
+    gen_is_on = true;
+    gen_keep();
+    shell_printf("ok play %d steps, %d times\r\n", gen_steps, gen_times);
+    return;
+  }
   if (argv[0][0] < '0' || argv[0][0] > '9' || argc > 2)
     goto usage;
   const freq_t f = my_atoui(argv[0]);
   const float want = argc == 2 ? my_atof(argv[1]) : 0;
-  bool allowed = gen_limits == 0;
-  for (int i = 0; i < gen_limits; i++)
-    if (f >= gen_limit[i][0] && f <= gen_limit[i][1])
-      allowed = true;
-  if (!allowed || f < 100000 || f > ULTRA_MAX_FREQ) {
+  if (!gen_allowed(f) || f < 100000 || f > ULTRA_MAX_FREQ) {
     shell_printf("error frequency not allowed\r\n");   // what was on stays on
     return;
   }
@@ -524,7 +797,7 @@ VNA_SHELL_FUNCTION(cmd_gen)
     shell_printf("error the Si4468 does not send\r\n");
   return;
 usage:
-  shell_printf("error usage: gen [{freq} [dB]|off|limit [off|{start} {stop}]|hold {seconds}]\r\n");
+  shell_printf("error usage: gen [{freq} [dB]|off|data|also|score|play|crash|limit [off|{start} {stop}]|hold {seconds}]\r\n");
 }
 #endif
 

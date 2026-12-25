@@ -228,6 +228,7 @@ void set_output_step_atten(int s)
 
 #ifdef __GEN__
 bool output_tuning = false;     // sa_cmd.c, gen_on()
+bool output_second = false;     // "gen also": the LO, idle beside a direct tone, sends by itself
 #endif
 
 void set_output_path(freq_t f, float level)
@@ -416,6 +417,9 @@ void set_output_path(freq_t f, float level)
     enable_ultra(true);
     enable_direct(true);
     enable_high(true);
+#ifdef __GEN__
+    if (!output_second)
+#endif
     enable_ADF_output(false, false);
     goto common2;
   case PATH_ULTRA:
@@ -5923,6 +5927,9 @@ static volatile int dummy;
 #ifdef TINYSA4
       if (MODE_OUTPUT(setting.mode)) {
         if (level_error) {
+#ifdef __GEN__
+          if (!ui_off || !(setting.mute || force_signal_path))    // the level set by hand is not on: the PC gets no stray line between its answers
+#endif
           drawMessageBox("WARNING", "Output level reduced", 2000);
           level_error = false;
           ui_mode_menu();   // Refresh menu

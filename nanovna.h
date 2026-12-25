@@ -2079,6 +2079,22 @@ extern int SI4463_pause_tx(void);
 extern int SI4463_is_tx_paused(void);
 extern int SI4463_sends(void);
 extern int SI4463_init_failed;
+#ifdef __GEN__
+extern bool output_second;
+extern bool SI4463_data;
+extern uint32_t SI4463_data_bps, SI4463_data_dev;
+extern void ADF4351_output(bool on);
+extern void SI4463_data_rate(uint32_t rate, uint32_t dev);
+extern void SI4463_key_mode(int on);
+extern void SI4463_keyed_tx(void);
+extern void SI4463_packet_setup(uint32_t rate);
+extern void SI4463_packet_mode(uint32_t dev);
+extern void SI4463_packet_fill(const uint8_t *p, int n);
+extern void SI4463_packet_start(int len);
+extern int SI4463_unanswered;
+extern void SI4463_revive(void);
+extern int SI4463_wait_CTS(void);
+#endif
 #ifdef __BURST__
 extern void SI4463_burst_mode(int on);
 extern void SI4463_burst_start(float period, float on_time, uint16_t count);

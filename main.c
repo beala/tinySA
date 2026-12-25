@@ -112,6 +112,7 @@ static bool shell_check_connect(void);
 static bool gen_redraw;                 // sa_cmd.c
 static volatile bool gen_expired;
 static void gen_check(void);
+#define GEN_NOW() (DWT->CYCCNT)
 #endif
 
 uint8_t sweep_mode = SWEEP_ENABLE;
@@ -2828,6 +2829,9 @@ VNA_SHELL_FUNCTION(cmd_usart)
 #include "sa_cmd.c"
 #ifdef __PULSE_CAL__
 #include "pulse_cal.c"
+#ifdef __GEN__
+#include "gen_play.c"
+#endif
 #endif
 
 //=============================================================================
@@ -3936,6 +3940,9 @@ void HardFault_Handler(void)
   uint32_t *sp;
   //__asm volatile ("mrs %0, msp \n\t": "=r" (sp) );
   __asm volatile("mrs %0, psp \n\t" : "=r"(sp));
+#ifdef __GEN__
+  gen_crashed(sp);
+#endif
   hard_fault_handler_c(sp);
 }
 

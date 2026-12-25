@@ -301,6 +301,9 @@ uint32_t reg_1 = 0;
 uint32_t reg_2 = 0;
 uint32_t reg_3 = 0;
 uint32_t reg_4 = 0;
+#ifdef __GEN__
+static uint32_t reg_4_sent = 0;                 // what the chip has: reg_4 is also cleared to have it written again
+#endif
 uint32_t reg_5 = 0;
 
 uint16_t id = 0;
@@ -337,7 +340,7 @@ static const enum {
 
 bool refDouble = false;
 static const bool refDiv2 = false;
-static const bool rfEnable = true;
+static bool rfEnable = true;
 static bool auxEnable = false;
 static const bool feedbackFromDivided = true;
 
@@ -427,6 +430,9 @@ void sendConfig(void) {
     //     bs devider             fb                          rf divider          bs divider               VCO down         mtld      aux sel    aux en           aux pwr         rf en           rf pwr        register 4
     reg = (bsDivider>>7) << 24 | (feedbackFromDivided<<23) | (out_div<<20)     | ((bsDivider&0x7f)<<12) | (powerDown<<11) | (0<<10) | (0<<9)  | (auxEnable<<8) | (auxPower<<6) | (rfEnable<<5) | (rfPower<<3) | 0b100;
     if (reg!=reg_4) {ADF4351_Latch(); ADF4351_WriteRegister32(id, reg); reg_4 = reg;}
+#ifdef __GEN__
+    reg_4_sent = reg;
+#endif
 
     // reg 3
     //     bscm      |  csr        mutedel   clkdiv mode        clkdiv           register 3
@@ -464,6 +470,9 @@ void sendConfig(void) {
     //     fb                          rf divider          bs divider       VCO down  mtld      aux sel    aux en           aux pwr         rf en           rf pwr        register 4
     reg = (feedbackFromDivided<<23) | (out_div<<20)     | (bsDivider<<12) | (0<<11) | (0<<10) | (0<<9)  | (auxEnable<<8) | (auxPower<<6) | (rfEnable<<5) | (rfPower<<3) | 0b100;
     if (reg!=reg_4) { ADF4351_Latch(); ADF4351_WriteRegister32(id, reg); reg_4 = reg;}
+#ifdef __GEN__
+    reg_4_sent = reg;
+#endif
 
     // reg 3
     //     csr       clkdiv mode             clkdiv         register 3
@@ -613,6 +622,27 @@ void ADF4351_retune(void)
 {
   sendConfig();
 }
+
+#ifdef __GEN__
+// The RF output alone: the VCO stays locked, so it is there again at once
+void ADF4351_output(bool on)
+{
+  rfEnable = on;
+  const uint32_t reg = (reg_4_sent & ~(1UL << 5)) | (on ? 1UL << 5 : 0);
+  if (reg_4_sent == 0 || reg == reg_4_sent)     // 0: sendConfig() was never there
+    return;
+  set_SPI_mode(SPI_MODE_SI);
+  if (SI4432_SPI_SPEED != ADF_SPI_SPEED)
+    SPI_BR_SET(SI4432_SPI, ADF_SPI_SPEED);
+  ADF4351_WriteRegister32(0, reg);
+  ADF4351_Latch();
+  if (SI4432_SPI_SPEED != ADF_SPI_SPEED)
+    SPI_BR_SET(SI4432_SPI, SI4432_SPI_SPEED);
+  reg_4_sent = reg;
+  if (reg_4)
+    reg_4 = reg;
+}
+#endif
 
 uint64_t ADF4351_set_frequency(int channel, uint64_t freqHz) {
   (void) channel;
@@ -1263,21 +1293,32 @@ extern volatile int sleep;
   };
 #else
 
+#ifdef __GEN__
+int SI4463_unanswered = 0;                      // commands it did not get ready for
+#define UNANSWERED SI4463_unanswered++
+#else
+#define UNANSWERED
+#endif
+
 int SI4463_wait_CTS(void) {
   int t=0;
 #ifdef __BURST__
   if (SI4463_burst) {                           // CTS over SPI: GPIO1 is the burst input
     while (SI4463_read_CTS_SPI() != 0xFF) {
-      if (++t >= SI4463_CTS_TIMEOUT/16)
+      if (++t >= SI4463_CTS_TIMEOUT/16) {
+        UNANSWERED;
         return -1;
+      }
     }
     return 0;
   }
 #endif
   while (!SI4463_READ_CTS) {
     t++;
-    if (t >=SI4463_CTS_TIMEOUT)
+    if (t >=SI4463_CTS_TIMEOUT) {
+      UNANSWERED;
       return -1;
+    }
   }
   return 0;
 }
@@ -1439,8 +1480,10 @@ read_again:
 #ifdef __BURST__
   if ((SPI_READ_16BIT(SI4432_SPI) >> 8) != 0xFF) {   // drop SI446X_CMD_READ_CMD_BUFF, the response follows only a CTS of 0xFF
     SI_CS_HIGH;
-    if (++t >= SI4463_CTS_TIMEOUT/16)
+    if (++t >= SI4463_CTS_TIMEOUT/16) {
+      UNANSWERED;
       return -1;
+    }
     goto read_again;
   }
 #else
@@ -1698,6 +1741,129 @@ void SI4463_set_output_level(int t)
 #endif
   }
 }
+#ifdef __GEN__
+bool SI4463_data = false;                     // the carrier of start_tx() carries the chip's own PN9 as 2GFSK, "gen data"
+uint32_t SI4463_data_bps, SI4463_data_dev;
+
+// MODEM_DATA_RATE (10 x), MODEM_TX_NCO_MODE (the 30 MHz of the TCXO) and MODEM_FREQ_DEV (28.6 Hz above 822 MHz)
+#define SI4463_DEVIATION(dev) ((uint64_t)(dev) * (524288 * 4) / 60000000)
+void SI4463_data_rate(uint32_t rate, uint32_t dev)
+{
+  const uint32_t r = rate * 10, d = SI4463_DEVIATION(dev);
+  uint8_t data[] = { SI446X_CMD_SET_PROPERTY, 0x20, 0x0a, 0x03, r >> 16, r >> 8, r, 0x01, 0xC9, 0xC3, 0x80, d >> 16, d >> 8, d };
+  SI4463_do_api(data, sizeof(data), NULL, 0);
+}
+
+// For "gen play". The carrier keyed through PB9 by the CPU, otherwise as for burst. Off: with the PA off, see SI4463_pause_tx()
+void SI4463_key_mode(int on)
+{
+  SI4463_burst_mode(on);
+  if (on) {
+    palClearLine(LINE_RX_CTS);
+    palSetLineMode(LINE_RX_CTS, PAL_MODE_OUTPUT_PUSHPULL | PAL_STM32_OSPEED_HIGHEST);
+  }
+}
+
+static void SI4463_put(const uint8_t *cmd, int len)
+{
+  if (!SI4463_unanswered)                       // no use, and each one would wait for 0.2 s
+    SI4463_do_api((void *)cmd, len, NULL, 0);
+}
+
+// At two moments the chip hangs for good, whatever comes next: READY 271 to 283 us after START_TX, one time in 50, and another
+// modulation type 18.3 to 18.5 us after READY has ended TX, which is as soon as the chip says that it is ready. That one is so
+// narrow that a build may never meet it, or, a few clocks slower, nearly always. Found by trying every moment, clock by clock,
+// for each pair of commands the player sends: nothing else does it. So READY is late enough, and what follows it too
+#define SI4463_CALM_TX    5                           // from START_TX to READY, in ticks of 0.1 ms: 400 to 500 us
+#define SI4463_CALM_READY 40                          // us from READY to the modulation type
+static systime_t SI4463_started;
+
+static int SI4463_ready(void)                         // out of TX
+{
+  while (chVTGetSystemTimeX() - SI4463_started < SI4463_CALM_TX) ;
+  const int lost = SI4463_set_state(SI446X_STATE_READY);
+  my_microsecond_delay(SI4463_CALM_READY);
+  return lost;
+}
+
+// TX with OOK from the pin, silent while it is low. After a packet the chip is READY by itself, and it is not known since when
+void SI4463_keyed_tx(void)
+{
+  static const uint8_t ook[] = { SI446X_CMD_SET_PROPERTY, 0x20, 0x01, 0x00, 0xA9 };
+  static const uint8_t no_deviation[] = { SI446X_CMD_SET_PROPERTY, 0x20, 0x03, 0x0a, 0, 0, 0 };
+  static const uint8_t start[] = { SI446X_CMD_ID_START_TX, 0, 0, 0, 0, 0, 0 };
+  my_microsecond_delay(SI4463_CALM_READY);
+  SI4463_put(ook, sizeof ook);
+  SI4463_put(no_deviation, sizeof no_deviation);
+  SI4463_put(start, sizeof start);
+  SI4463_started = chVTGetSystemTimeX();
+  SI4463_in_tx_mode = true;
+  SI4463_tx_paused = false;
+}
+
+// What packets need and the keyed carrier does not mind: the rate, and no preamble, sync word, CRC or whitening of the chip's own
+void SI4463_packet_setup(uint32_t rate)
+{
+  static const uint8_t no_preamble[] = { SI446X_CMD_SET_PROPERTY, 0x10, 0x01, 0x00, 0x00 };
+  static const uint8_t no_sync[] = { SI446X_CMD_SET_PROPERTY, 0x11, 0x01, 0x00, 0x81 };
+  static const uint8_t no_crc[] = { SI446X_CMD_SET_PROPERTY, 0x12, 0x01, 0x00, 0x00 };
+  static const uint8_t plain[] = { SI446X_CMD_SET_PROPERTY, 0x12, 0x01, 0x06, 0x00 };
+  static const uint8_t field[] = { SI446X_CMD_SET_PROPERTY, 0x12, 0x02, 0x0f, 0x00, 0x00 };
+  SI4463_data_rate(rate, 0);
+  SI4463_put(no_preamble, sizeof no_preamble);
+  SI4463_put(no_sync, sizeof no_sync);
+  SI4463_put(no_crc, sizeof no_crc);
+  SI4463_put(plain, sizeof plain);
+  SI4463_put(field, sizeof field);
+}
+
+// READY, and the next TX sends a packet from the FIFO as 2GFSK
+void SI4463_packet_mode(uint32_t dev)
+{
+  static const uint8_t fifo[] = { SI446X_CMD_SET_PROPERTY, 0x20, 0x01, 0x00, 0x03 };
+  static const uint8_t empty[] = { SI446X_CMD_ID_FIFO_INFO, 0x01 };
+  const uint32_t d = SI4463_DEVIATION(dev);
+  const uint8_t deviation[] = { SI446X_CMD_SET_PROPERTY, 0x20, 0x03, 0x0a, d >> 16, d >> 8, d };
+  if (!SI4463_unanswered)
+    SI4463_ready();
+  SI4463_put(fifo, sizeof fifo);
+  SI4463_put(deviation, sizeof deviation);
+  SI4463_put(empty, sizeof empty);
+  if (!SI4463_unanswered)
+    SI4463_WAIT_CTS;                                 // filled while it is being emptied, the chip never answers again
+}
+
+void SI4463_packet_fill(const uint8_t *p, int n)     // needs no CTS
+{
+  set_SPI_mode(SPI_MODE_SI);
+  SI_CS_LOW;
+  SPI_WRITE_8BIT(SI4432_SPI, 0x66);                  // WRITE_TX_FIFO
+  while (n--) {
+    while (SPI_TX_IS_NOT_EMPTY(SI4432_SPI));
+    SPI_WRITE_8BIT(SI4432_SPI, *p++);
+  }
+  while (SPI_IS_BUSY(SI4432_SPI));
+  SI_CS_HIGH;
+}
+
+// It hangs, or a command got lost: off at once, then set up anew
+void SI4463_revive(void)
+{
+  SI_SDN_HIGH;                                       // first of all: SI4463_init_rx() lets go of the pin, which could key the carrier
+  my_microsecond_delay(100);
+  SI4463_init_rx();
+  SI4463_refresh_gpio();
+  SI4463_unanswered = 0;
+}
+
+void SI4463_packet_start(int len)                    // READY again by itself after len bytes
+{
+  uint8_t start[] = { SI446X_CMD_ID_START_TX, 0, 0x30, len >> 8, len, 0, 0 };
+  SI4463_put(start, sizeof start);
+  SI4463_started = chVTGetSystemTimeX();
+}
+#endif
+
 void SI4463_start_tx(uint8_t CHANNEL)
 {
 //   si446x_state_t s;
@@ -1717,6 +1883,9 @@ void SI4463_start_tx(uint8_t CHANNEL)
     uint8_t data[] = {
      SI446X_CMD_SET_PROPERTY, 0x20, 0x01, 0x00,
 #ifdef __BURST__
+#ifdef __GEN__
+     SI4463_data && !SI4463_burst ? 0x13 :     // 2GFSK, PN9 from the chip itself
+#endif
      SI4463_burst ? 0xA9 : 0x00,  // OOK in asynchronous direct mode from GPIO1 (burst) or CW mode
 #else
      0x00,  // CW mode
@@ -1724,6 +1893,10 @@ void SI4463_start_tx(uint8_t CHANNEL)
     };
     SI4463_do_api(data, sizeof(data), NULL, 0);
   }
+#ifdef __GEN__
+  if (SI4463_data && !SI4463_burst)
+    SI4463_data_rate(SI4463_data_bps, SI4463_data_dev);
+#endif
 #ifdef __BURST__
   if (SI4463_burst) {               // OOK also shifts by MODEM_FREQ_DEV (300kHz from the RX config): keep the carrier frequency
     static const uint8_t no_deviation[] = { SI446X_CMD_SET_PROPERTY, 0x20, 0x03, 0x0a, 0x00, 0x00, 0x00 };
@@ -2868,7 +3041,7 @@ int SI4463_pause_tx(void)
     SI4463_burst_stop();
 #endif
   SI4463_tx_paused = true;
-  if (SI4463_set_state(SI446X_STATE_READY))
+  if (SI4463_ready())
     return -1;
   for (int i = 0; i < 20; i++) {
     si446x_state_t s = SI4463_ask_state();
