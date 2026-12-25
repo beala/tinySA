@@ -16,6 +16,7 @@
 
 #include "hal.h"
 #include "nanovna.h"
+#include <string.h>
 #ifdef __USE_USB_MSC__
 #include "usb_msc.h"
 #endif
@@ -210,6 +211,38 @@ static const USBDescriptor vcom_configuration_descriptor = {
   vcom_configuration_descriptor_data
 };
 
+#if defined(__GEN__) && defined(__USE_USB_MSC__)
+/*
+ * The disk is there only while USB DISK mode is on. A computer keeps asking a disk how it is: when the
+ * tinySA once stood still, a server's USB and its disk queries stood still with it.
+ */
+static volatile bool disk_offered = false;
+static uint8_t serial_device[sizeof vcom_device_descriptor_data];
+static uint8_t serial_configuration[VCOM_CONFIGURATION_SIZE - 9 - 7 - 7]; // without the last interface and its two endpoints
+static const USBDescriptor serial_device_descriptor = { sizeof serial_device, serial_device };
+static const USBDescriptor serial_configuration_descriptor = { sizeof serial_configuration, serial_configuration };
+
+static void fill_serial_only(void)
+{
+  memcpy(serial_device, vcom_device_descriptor_data, sizeof serial_device);
+  serial_device[12] = 0x02;                     // bcdDevice 0x0202: another layout, Windows selects the drivers again
+  memcpy(serial_configuration, vcom_configuration_descriptor_data, sizeof serial_configuration);
+  serial_configuration[2] = sizeof serial_configuration;    // wTotalLength
+  serial_configuration[4] = VCOM_INTERFACES - 1;            // bNumInterfaces
+}
+
+// Off the bus and on again, so that the computer looks at the interfaces anew
+void usb_offer_disk(bool on)
+{
+  if (disk_offered == on)
+    return;
+  usbDisconnectBus(&USBD1);
+  disk_offered = on;
+  chThdSleepMilliseconds(300);
+  usbConnectBus(&USBD1);
+}
+#endif
+
 /*
  * U.S. English language identifier.
  */
@@ -294,8 +327,16 @@ static const USBDescriptor *get_descriptor(USBDriver *usbp,
   (void)lang;
   switch (dtype) {
   case USB_DESCRIPTOR_DEVICE:
+#if defined(__GEN__) && defined(__USE_USB_MSC__)
+    if (!disk_offered)
+      return &serial_device_descriptor;
+#endif
     return &vcom_device_descriptor;
   case USB_DESCRIPTOR_CONFIGURATION:
+#if defined(__GEN__) && defined(__USE_USB_MSC__)
+    if (!disk_offered)
+      return &serial_configuration_descriptor;
+#endif
     return &vcom_configuration_descriptor;
   case USB_DESCRIPTOR_STRING:
     if (dindex < 4)
@@ -361,6 +402,9 @@ static void usb_event(USBDriver *usbp, usbevent_t event) {
   switch (event) {
   case USB_EVENT_RESET:
     fill_serial_string();
+#if defined(__GEN__) && defined(__USE_USB_MSC__)
+    fill_serial_only();
+#endif
 #ifdef __USE_USB_MSC__
     {
       /* usb_lld_reset() has just allocated the EP0 buffers.*/

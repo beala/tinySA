@@ -4634,8 +4634,12 @@ void usb_disk_mode(void)
   lcd_set_font(FONT_SMALL);
   ili9341_bulk_finish();             // No SPI1 use from here until msc_medium_stop()
   msc_exit_request = false;
-  if (!error)
+  if (!error) {
     msc_medium_start(blocks);
+#ifdef __GEN__
+    usb_offer_disk(true);
+#endif
+  }
   while (true) {
     if (touch_check() == EVT_TOUCH_PRESSED)
       break;
@@ -4650,8 +4654,12 @@ void usb_disk_mode(void)
     wdgReset(&WDGD1);
 #endif
   }
-  if (!error)
+  if (!error) {
     msc_medium_stop();
+#ifdef __GEN__
+    usb_offer_disk(false);
+#endif
+  }
   SD_PowerOff();                     // The PC may have changed the card
   msc_exit_request = false;
   msc_enter_request = false;

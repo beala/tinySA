@@ -1870,6 +1870,9 @@ void msc_medium_start(uint32_t blocks);
 void msc_medium_stop(void);
 bool msc_eject_requested(void);
 void usb_disk_mode(void);
+#ifdef __GEN__
+void usb_offer_disk(bool on);            // usbcfg.c
+#endif
 void clock_at_48MHz(void);
 #endif
 #endif
